@@ -1,0 +1,13 @@
+.DS_Store
+Shared/BuildKey.swift
+*.ipa
+*.p12
+*.mobileprovision
+*.xcuserstate
+*.xcodeproj/
+.env*
+Generated/
+build/
+Payload/
+sim/
+shots/

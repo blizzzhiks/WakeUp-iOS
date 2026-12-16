@@ -1,0 +1,79 @@
+name: Build iPhone IPA
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build unsigned application
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
+          echo "let buildBytes: [UInt8] = [$(openssl rand 32 | od -An -v -tu1 | xargs | tr ' ' ',')]" > Shared/BuildKey.swift
+          swiftc App/CodeReader.swift App/Movement.swift Shared/Palette.swift App/Training.swift Shared/Moment.swift Shared/BuildKey.swift Shared/LocalSync.swift Tests/main.swift -o "$RUNNER_TEMP/test-alarms"
+          "$RUNNER_TEMP/test-alarms"
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+          xcodebuild build -project WakeUp.xcodeproj -scheme WakeUp -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/WakeUp.app Payload/
+          plutil -lint Payload/WakeUp.app/Info.plist
+          plutil -extract NSAlarmKitUsageDescription raw Payload/WakeUp.app/Info.plist
+          lipo Payload/WakeUp.app/WakeUp -verify_arch arm64
+          test -d Payload/WakeUp.app/Metadata.appintents
+          app=Payload/WakeUp.app
+          ext="$app/PlugIns/WakeWidget.appex"
+          lipo "$ext/WakeWidget" -verify_arch arm64
+          plutil -lint "$ext/Info.plist"
+          for plist in "$app/Info.plist" "$ext/Info.plist"; do
+            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "2.4"
+            test "$(plutil -extract CFBundleVersion raw "$plist")" = "10"
+          done
+          mv "$app/PlugIns" ./PlugIns
+          ditto -c -k --keepParent Payload WakeUp-Core.ipa
+          mv ./PlugIns "$app/PlugIns"
+          codesign --force -s - --entitlements Group.plist "$ext"
+          codesign --force -s - --entitlements Group.plist "$app"
+          codesign --verify --deep "$app"
+          ditto -c -k --keepParent Payload WakeUp.ipa
+          unzip -tq WakeUp-Core.ipa
+          unzip -tq WakeUp.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WakeUp-iPhone
+          path: WakeUp*.ipa
+          retention-days: 1
+          if-no-files-found: error
+      - name: Capture actual screens
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=[d for k,v in json.load(sys.stdin)["devices"].items() if "iOS-26" in k for d in v if "iPhone" in d["name"]]; print(sorted(devices,key=lambda d: d["name"]!="iPhone 16e")[0]["udid"])')
+          xcrun simctl boot "$device"
+          xcodebuild build -quiet -project WakeUp.xcodeproj -scheme WakeUp -configuration Debug -destination "id=$device" -derivedDataPath sim CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" sim/Build/Products/Debug-iphonesimulator/WakeUp.app
+          mkdir shots
+          for screen in push modes warm cool; do
+            xcrun simctl launch --terminate-running-process "$device" io.github.blizzzhiks.wakeup "wake-$screen" -AppleLanguages '(ru)' -AppleLocale ru_RU
+            sleep 7
+            xcrun simctl io "$device" screenshot "shots/$screen.png"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WakeUp-Preview
+          path: shots/*.png
+          retention-days: 1
+          if-no-files-found: warn

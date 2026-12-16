@@ -1,0 +1,63 @@
+name: WakeUp
+options:
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  WakeUp:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    dependencies:
+      - target: WakeWidget
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.blizzzhiks.wakeup
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        DEVELOPMENT_LANGUAGE: ru
+        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "2.4"
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Wake Up
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: ru
+        CFBundleLocalizations: [ru]
+        NSCameraUsageDescription: Камера нужна для подсчёта упражнений и сканирования QR-кодов и штрихкодов. Кадры не записываются и не отправляются.
+        NSAlarmKitUsageDescription: Wake Up использует будильники для звонка по твоему расписанию, в том числе при заблокированном экране.
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIUserInterfaceStyle: Dark
+        LSRequiresIPhoneOS: true
+  WakeWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.blizzzhiks.wakeup.widget
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "2.4"
+        SKIP_INSTALL: YES
+    info:
+      path: Generated/Widget.plist
+      properties:
+        CFBundleDisplayName: Wake Up
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: ru
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+schemes:
+  WakeUp:
+    build:
+      targets:
+        WakeUp: all
