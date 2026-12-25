@@ -6,7 +6,8 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
     private let queue = DispatchQueue(label:"WakeUp.pose",qos:.userInitiated)
     private var running = false
     private var mode = Challenge.push
-    private var tracker = BodyCounter()
+    private var tracker = WorkoutCounter()
+    private var activeID = UUID()
     private var prior = [UInt8]()
     private var last = 0.0
     private var token = UUID()
@@ -16,13 +17,14 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
     @Published var code = ""
     @Published var unavailable = false
     private var expected:String?
-    func start(_ challenge:Challenge,expected:String? = nil) {
+    func start(_ challenge:Challenge,expected:String? = nil,exercise:Exercise = .push,restart:Bool = false) {
         code = ""
         joints = []
         let id = UUID()
         token = id
         unavailable = false
         message = "Подготовка камеры…"
+        if restart { count = 0 }
         let saved = count
         AVCaptureDevice.requestAccess(for:.video) { [weak self] allowed in
             DispatchQueue.main.async {
@@ -41,9 +43,10 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
                     }
                     self.expected = expected
                     self.mode = challenge
-                    self.tracker = BodyCounter()
+                    self.activeID = id
+                    self.tracker = WorkoutCounter(exercise,saved:saved)
                     self.prior = []
-                    self.tracker.count = saved
+                    self.last = 0
                     self.running = true
                     if self.capture.inputs.isEmpty {
                         guard self.configure() else {
@@ -57,7 +60,7 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
                     self.capture.startRunning()
                     DispatchQueue.main.async {
                         guard self.token == id else { return }
-                        self.message = challenge == .qr ? "Наведи камеру на QR-код или штрихкод" : "Встань перед камерой"
+                        self.message = challenge == .qr ? "Наведи камеру на QR-код или штрихкод" : exercise.placement
                     }
                 }
             }
@@ -121,10 +124,11 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
         let now = ProcessInfo.processInfo.systemUptime
         guard running,now-last >= (mode == .qr ? 0.14 : 0.064), let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         last = now
+        let id = activeID
         let handler = VNImageRequestHandler(cvPixelBuffer:buffer,orientation:.up)
         if mode == .qr {
             if let digest = try? CodeReader.scan(handler,expected:expected) {
-                DispatchQueue.main.async { self.code = digest }
+                DispatchQueue.main.async { if self.token == id { self.code = digest } }
             }
             return
         }
@@ -132,14 +136,29 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
         let dy = VerticalMotion.shift(prior,grid)
         prior = grid
         let req = VNDetectHumanBodyPoseRequest()
-        try? handler.perform([req])
+        let faceRequest = VNDetectFaceRectanglesRequest()
+        if tracker.kind == .crunch {
+            try? handler.perform([req,faceRequest])
+        } else { try? handler.perform([req]) }
+        let people = req.results ?? []
+        // Prefer the person in the middle over partial reflections near the edges.
+        func centrality(_ person:VNHumanBodyPoseObservation) -> Double {
+            guard let points = try? person.recognizedPoints(.all) else { return -10 }
+            let torso:[VNHumanBodyPoseObservation.JointName] = [.neck,.leftShoulder,.rightShoulder,.leftHip,.rightHip]
+            let xs = torso.compactMap { points[$0] }.filter { $0.confidence >= 0.18 }.map { Double($0.location.x) }
+            guard !xs.isEmpty else { return -10 }
+            return Double(xs.count)*0.024-abs(xs.reduce(0,+)/Double(xs.count)-0.5)
+        }
+        let main = tracker.kind == .push ? (people.count == 1 ? people.first : nil) :
+            people.max { centrality($0) < centrality($1) }
         var marks = [CGPoint]()
-        var sample:BodySample?
-        if let results = req.results, results.count == 1, let pose = results.first,
+        var sample:WorkoutFrame?
+        var headY:Double?
+        if let pose = main,
            let found = try? pose.recognizedPoints(.all) {
             typealias Joint = VNHumanBodyPoseObservation.JointName
             func point(_ key:Joint) -> CGPoint? {
-                guard let p = found[key], p.confidence >= 0.22 else { return nil }
+                guard let p = found[key], p.confidence >= (tracker.kind == .push ? 0.22 : 0.16) else { return nil }
                 return CGPoint(x:p.location.x,y:1-p.location.y)
             }
             func mid(_ a:Joint,_ b:Joint) -> Double? {
@@ -156,21 +175,48 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
             let angles = arms.compactMap { $0 }
             let left = point(.leftShoulder), right = point(.rightShoulder)
             let nose = point(.nose)
+            headY = nose.map { Double($0.y) }
+            if tracker.kind == .push,let nose { marks = [nose] }
             if let y = mid(.leftShoulder,.rightShoulder) ?? point(.neck).map({ Double($0.y) }) {
                 let width = left.flatMap { a in right.map { Double(abs(a.x-$0.x)) } } ?? 0.24
-                sample = BodySample(shoulders:y,width:width,nose:nose.map { Double($0.y) },
-                    anchor:mid(.leftWrist,.rightWrist),angle:angles.max())
+                let body = BodySample(shoulders:y,width:width,nose:nose.map { Double($0.y) },
+                    anchor:mid(.leftWrist,.rightWrist),angle:tracker.kind == .pull ? angles.min() : angles.max())
+                let le = point(.leftElbow), re = point(.rightElbow)
+                let hips = [point(.leftHip),point(.rightHip)].compactMap { $0 }
+                let shoulders = [left,right].compactMap { $0 }
+                let cx = shoulders.isEmpty ? (point(.neck)?.x ?? 0.5) : shoulders.map { $0.x }.reduce(0,+)/Double(shoulders.count)
+                let hipX = hips.isEmpty ? nil : hips.map { $0.x }.reduce(0,+)/Double(hips.count)
+                let pair = shoulders.count == 2 && le != nil && re != nil
+                let hands = point(.leftWrist) != nil || point(.rightWrist) != nil
+                let even = abs((left?.y ?? 0)-(right?.y ?? 0)) < 0.105 && abs((le?.y ?? 0)-(re?.y ?? 0)) < 0.11
+                sample = WorkoutFrame(body:body,elbow:mid(.leftElbow,.rightElbow),
+                    hips:mid(.leftHip,.rightHip),knees:mid(.leftKnee,.rightKnee),
+                    torsoX:hipX.map { abs($0-cx)*ratio },
+                    pairedArms:pair,aligned:even,shoulderX:cx,hasGrip:hands)
+                marks = [left,right,nose,le,re,point(.leftWrist),point(.rightWrist)].compactMap { $0 } + hips
             }
-            marks = [left,right,nose].compactMap { $0 }
-        } else if (req.results?.count ?? 0) > 1 { tracker.reset() }
-        tracker.feed(sample,dy:dy,at:now)
+        } else if tracker.kind == .push && people.count > 1 { tracker.reset() }
+        var face:CrunchFace?
+        if tracker.kind == .crunch {
+            var closest = 0.26
+            for observation in faceRequest.results ?? [] {
+                let box = observation.boundingBox
+                let distance = abs(Double(box.midX)-0.5)
+                guard distance < closest,box.height > 0.035,box.height < 0.32 else { continue }
+                closest = distance
+                face = CrunchFace(x:Double(box.midX),y:1-Double(box.midY),size:Double(box.height))
+            }
+            if let face { marks.append(CGPoint(x:face.x,y:face.y)) }
+        }
+        tracker.feed(sample,dy:dy,at:now,face:face,headY:headY)
         let state = tracker
         let visible = marks
         DispatchQueue.main.async {
+            guard self.token == id else { return }
             self.joints = visible
             self.message = state.hint
             if self.count != state.count {
-                UIImpactFeedbackGenerator(style:.medium).impactOccurred()
+                if state.kind != .plank { UIImpactFeedbackGenerator(style:.medium).impactOccurred() }
                 self.count = state.count
             }
         }

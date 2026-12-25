@@ -7,11 +7,11 @@ struct ChallengeSettings:View {
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
-                Text(item.mode == .plain ? "Обычный звонок" : "Уровень \(item.mode.steps.count) из 3").font(.headline)
+                Text(item.mode == .plain ? "Обычный звонок" : "Задания · \(item.mode.steps.count + (item.mode.reps ? item.workout.count-1 : 0))").font(.headline)
                 Spacer()
                 if item.mode != .plain { Button("Сбросить") { item.challenge = .plain } }
             }
-            Text(item.mode == .plain ? "Выбери одно или несколько заданий. Без них звонок выключается кнопкой." : item.mode.name)
+            Text(item.mode == .plain ? "Выбери одно или несколько заданий. Без них звонок выключается кнопкой." : item.taskName)
                 .font(.subheadline).foregroundStyle(store.theme.accent)
             ForEach(Challenge.tasks) { task in
                 let selected = item.mode.steps.contains(task)
@@ -24,10 +24,11 @@ struct ChallengeSettings:View {
                         Image(systemName:task.symbol).frame(width:36,height:36)
                             .foregroundStyle(selected ? .white : store.theme.accent)
                             .background(selected ? store.theme.solid : store.theme.base,in:RoundedRectangle(cornerRadius:12))
-                        Text(task.name).font(.headline)
+                        Text(task == .push ? "Упражнения" : task.name).font(.headline)
                     }
                 }.tint(store.theme.solid)
             }
+            if item.mode.reps { ExercisePicker(item:$item) }
             Divider()
             if item.mode.usesMath {
                 Picker("Задача",selection:Binding(get:{max(1,item.level)},set:{item.level = $0})) {
@@ -35,10 +36,6 @@ struct ChallengeSettings:View {
                 }
             }
             if item.mode.usesMath { Text(samples[max(1,item.level)]).foregroundStyle(store.theme.accent) }
-            if item.mode.reps {
-                Stepper("Повторения · \(item.target)",value:Binding(get:{item.target},set:{item.repetitions = $0}),in:5...30,step:5)
-                Text("Поставь iPhone перед собой. Замри на прямых руках, чтобы камера видела голову и плечи.").font(.footnote).foregroundStyle(.secondary)
-            }
             if item.mode.scans {
                 Picker("Какой код",selection:Binding(get:{item.acceptsAnyCode},set:{item.anyCode = $0})) {
                     Text("Любой").tag(true)
@@ -59,16 +56,18 @@ struct MotionCard:View {
     @ObservedObject var coach:Coach
     let item:Entry
     let step:Challenge
+    let goal:ExerciseGoal
+    let heading:String
     var body:some View {
         HStack(spacing:12) {
             VStack(alignment:.leading,spacing:8) {
-                Text(item.mode.title(for:step)).font(.subheadline.bold()).foregroundStyle(store.theme.accent)
+                Text(heading).font(.subheadline.bold()).foregroundStyle(store.theme.accent)
                 if step == .push {
                     HStack(alignment:.firstTextBaseline,spacing:4) {
-                        Text("\(coach.count)").font(.system(size:44,weight:.bold,design:.rounded))
-                        Text("/ \(item.target)").font(.title3.bold()).foregroundStyle(.secondary)
+                        Text(goal.kind == .plank ? String(format:"%d:%02d",max(0,goal.target-coach.count)/60,max(0,goal.target-coach.count)%60) : "\(coach.count)").font(.system(size:44,weight:.bold,design:.rounded))
+                        if goal.kind != .plank { Text("/ \(goal.target)").font(.title3.bold()).foregroundStyle(.secondary) }
                     }
-                    ProgressView(value:Double(min(item.target,coach.count)),total:Double(item.target)).tint(store.theme.accent)
+                    ProgressView(value:Double(min(goal.target,coach.count)),total:Double(goal.target)).tint(store.theme.accent)
                 }
                 Text(coach.message).font(.caption).fixedSize(horizontal:false,vertical:true)
             }.frame(maxWidth:.infinity,alignment:.leading)

@@ -17,14 +17,31 @@ struct Entry: Codable, Identifiable {
     var once: Date?
     var challenge: Challenge?
     var repetitions: Int?
+    var exercises: [ExerciseGoal]?
     var digest: String?
     var anyCode: Bool?
     var acceptsAnyCode: Bool { anyCode ?? (digest == nil) }
     var expectedCode: String? { acceptsAnyCode ? nil : digest }
     var batch: UUID?
     var bedtime: Date?
+    var checkedIn: Date?
+    var reminders: Bool?
+    var bedChoices: [String:Int]?
+    var routesStopToTask: Bool?
+    var systemID: UUID?
+    var alarmID: UUID { systemID ?? id }
+    var slot:AlarmSlot {
+        let c = Calendar.current.dateComponents([.hour,.minute],from:time)
+        return AlarmSlot(fixed:batch == nil ? nil : time,hour:c.hour ?? 0,minute:c.minute ?? 0,days:days,song:song)
+    }
     var mode:Challenge { challenge ?? (level > 0 ? .math : .plain) }
-    var target:Int { min(30,max(5,repetitions ?? 10)) }
+    var workout:[ExerciseGoal] {
+        ExerciseGoal.resolve(exercises,legacy:repetitions)
+    }
+    var taskName:String {
+        guard mode.reps else { return mode.name }
+        return (workout.map { $0.kind.name } + mode.steps.dropFirst().map { $0 == .qr ? "Код" : $0.name }).joined(separator:" → ")
+    }
     func validate() throws {
         if mode.scans && !acceptsAnyCode && digest == nil { throw issue("Сначала запомни QR-код или штрихкод в разделе заданий.") }
     }
@@ -73,32 +90,12 @@ func copyMedia(_ source: URL, video: Bool) throws -> String {
 }
 
 // AlarmKit receives a short local PCM tone. The app plays the complete song.
-func makeTone(_ song: String) throws -> String {
+func makeTone(_ song:String) -> String? {
     let name = UUID().uuidString + ".caf"
     let path = soundFolder.appendingPathComponent(name)
-    let input = try AVAudioFile(forReading: media(song))
-    let format = input.processingFormat
-    guard input.length > 0, format.channelCount <= 2, format.sampleRate <= 96000 else {
-        throw issue("Выбери обычный стереофайл MP3, M4A или WAV.")
-    }
-    let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM,
-        AVSampleRateKey: format.sampleRate, AVNumberOfChannelsKey: format.channelCount,
-        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
-        AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
-    let output = try AVAudioFile(forWriting: path, settings: settings)
-    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16384) else {
-        throw issue("Не удалось подготовить звук.")
-    }
-    var remaining = min(input.length, AVAudioFramePosition(format.sampleRate * 27))
-    let initial = remaining
-    while remaining > 0 {
-        try input.read(into: buffer, frameCount: AVAudioFrameCount(min(remaining, 16384)))
-        if buffer.frameLength == 0 { break }
-        try output.write(from: buffer)
-        remaining -= AVAudioFramePosition(buffer.frameLength)
-    }
-    guard remaining < initial else { throw issue("Пустая мелодия.") }
-    return name
+    if (try? WakeTone.render(from:media(song),to:path)) == true { return name }
+    try? files.removeItem(at:path)
+    return nil
 }
 
 struct WakeData: AlarmMetadata {}
@@ -117,6 +114,22 @@ struct OpenWake: LiveActivityIntent {
         return .result()
     }
 }
+// iOS owns the stop control. This intent requests foreground presentation
+// after a stop. It cannot veto the system dismissal.
+struct OpenStoppedTask: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Перейти к заданию"
+    static var openAppWhenRun = true
+    @Parameter(title:"Будильник") var key:String
+    init() { key = "" }
+    init(_ id:UUID) { key = id.uuidString }
+    @MainActor func perform() async throws -> some IntentResult {
+        if UUID(uuidString:key) != nil {
+            UserDefaults.standard.set(key,forKey:"pending")
+            NotificationCenter.default.post(name:.wakeNow,object:nil)
+        }
+        return .result()
+    }
+}
 extension Notification.Name { static let wakeNow = Notification.Name("wakeNow") }
 struct Session: Identifiable {
     let id = UUID()
@@ -127,6 +140,19 @@ struct Session: Identifiable {
 @MainActor final class Store: ObservableObject {
     @Published var entries: [Entry] = []
     @Published var ringing: Session?
+    @Published var activity = ActivityLog()
+    @Published var historyIssue = ""
+    private let historyFile = root.appendingPathComponent("activity-v1.json")
+    private var historyReadable = true
+    func record(_ session:Session,stage:Int = 0,goal:ExerciseGoal? = nil,count:Int = 0) {
+        guard historyReadable,!session.preview else { return }
+        guard activity.record(session.id,preview:session.preview,stage:stage,goal:goal,count:count,
+                              at:.now,cal:activityCalendar) else { return }
+        do {
+            try JSONEncoder().encode(activity).write(to:historyFile,options:.atomic)
+            historyIssue = ""
+        } catch { historyIssue = "Не удалось сохранить статистику на iPhone." }
+    }
     @Published var error = ""
     @Published var working = false
     @Published var theme = PhotoTheme.basic
@@ -184,6 +210,13 @@ struct Session: Identifiable {
     init() {
         do {
             for dir in [root,soundFolder] { try files.createDirectory(at: dir, withIntermediateDirectories: true) }
+            if files.fileExists(atPath:historyFile.path) {
+                do { activity = try JSONDecoder().decode(ActivityLog.self,from:Data(contentsOf:historyFile)) }
+                catch {
+                    historyReadable = false
+                    historyIssue = "История недоступна. Запись приостановлена, чтобы сохранить данные."
+                }
+            }
             if let data = defaults.data(forKey: "alarms") {
                 entries = try JSONDecoder().decode([Entry].self, from: data)
             }
@@ -205,14 +238,16 @@ struct Session: Identifiable {
     }
     func refresh() {
         if let pending = defaults.string(forKey: "pending"),
-           let item = entries.first(where: { $0.id.uuidString == pending }) {
+           let item = entries.first(where: { $0.alarmID.uuidString == pending }) {
             defaults.removeObject(forKey: "pending")
-            ringing = Session(entry: item, preview: false)
+            if ringing?.entry.alarmID != item.alarmID || ringing?.preview == true {
+                ringing = Session(entry:item,preview:false)
+            }
         }
         guard !working else { return }
         guard let current = try? manager.alarms else { publishWidget(); return }
         let ids = Set(current.map(\.id))
-        for index in entries.indices where entries[index].enabled && !ids.contains(entries[index].id) {
+        for index in entries.indices where entries[index].enabled && !ids.contains(entries[index].alarmID) {
             entries[index].enabled = false
         }
         save()
@@ -225,11 +260,12 @@ struct Session: Identifiable {
         }
     }
     func disable(_ item: Entry, delete: Bool = false) throws {
-        if try manager.alarms.contains(where: { $0.id == item.id }) { try manager.cancel(id: item.id) }
+        guard let stored = entries.first(where:{ $0.id == item.id }) else { return }
+        if try manager.alarms.contains(where: { $0.id == stored.alarmID }) { try manager.cancel(id: stored.alarmID) }
         if let index = entries.firstIndex(where: { $0.id == item.id }) {
             if delete { entries.remove(at: index) } else { entries[index].enabled = false }
         }
-        if item.batch != nil { UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers:[item.id.uuidString]) }
+        if item.batch != nil { clearReminders(item) }
         removeTone(item.id)
         save()
     }
@@ -245,32 +281,102 @@ struct Session: Identifiable {
         try await scheduleOne(item)
     }
     func scheduleOne(_ item:Entry) async throws {
+        // Resolve once, before audio preparation, and use the exact same date in the widget.
+        let slot = item.slot
+        let fire = slot.fireDate(after:.now)
+        guard !item.days.isEmpty || fire != nil else { throw issue("Не получилось определить время звонка.") }
+        let existing = entries.first(where:{ $0.id == item.id })
+        let registered = try existing.map { old in try manager.alarms.contains { $0.id == old.alarmID } } ?? false
+        if let old = existing,(old.routesStopToTask ?? false) == item.mode.requiresTask,item.slot.canReuse(old.slot,registered:registered),
+           let index = entries.firstIndex(where:{ $0.id == item.id }) {
+            var updated = item
+            updated.enabled = true
+            updated.once = old.once
+            updated.systemID = old.systemID
+            updated.routesStopToTask = old.routesStopToTask
+            entries[index] = updated
+            save()
+            return
+        }
+        let newID = UUID()
         let days: [Locale.Weekday] = [.monday,.tuesday,.wednesday,.thursday,.friday,.saturday,.sunday]
         let t = Calendar.current.dateComponents([.hour,.minute], from: item.time)
         let time = Alarm.Schedule.Relative.Time(hour: t.hour ?? 8, minute: t.minute ?? 0)
-        let relative = Alarm.Schedule.relative(.init(time: time, repeats: item.days.isEmpty ? .never : .weekly(item.days.sorted().map { days[$0] })))
+        let schedule: Alarm.Schedule
+        if let fire {
+            schedule = .fixed(fire)
+        } else {
+            schedule = .relative(.init(time:time,repeats:.weekly(item.days.sorted().map { days[$0] })))
+        }
         let stop = AlarmButton(text: "Стоп", textColor: .white, systemImageName: "stop.fill")
         let enter = AlarmButton(text: "Открыть", textColor: .white, systemImageName: "sunrise.fill")
         let alert = AlarmPresentation.Alert(title: "Доброе утро!", stopButton: stop, secondaryButton: enter, secondaryButtonBehavior: .custom)
         let attrs = AlarmAttributes<WakeData>(presentation: .init(alert: alert), tintColor: theme.accent)
         var tone: String?
         if !item.song.isEmpty {
-            tone = try await Task.detached { try makeTone(item.song) }.value
+            tone = await Task.detached { makeTone(item.song) }.value
         }
         let configuration = AlarmManager.AlarmConfiguration<WakeData>(
-            schedule: item.batch == nil ? relative : .fixed(item.time), attributes: attrs, secondaryIntent: OpenWake(item.id),
+            schedule: schedule, attributes: attrs,
+            stopIntent: item.mode.requiresTask ? OpenStoppedTask(newID) : nil, secondaryIntent: OpenWake(newID),
             sound: tone.map { AlertConfiguration.AlertSound.named($0) } ?? .default)
         do {
-            _ = try await manager.schedule(id: item.id, configuration: configuration)
+            guard fire.map({ $0 > Date() }) ?? true else {
+                throw issue("Время звонка уже прошло. Выбери время позже.")
+            }
+            let result = try await manager.schedule(id:newID,configuration:configuration)
+            guard result.id == newID else { throw issue("iOS не подтвердила новый будильник.") }
         } catch {
             if let tone { try? files.removeItem(at: soundFolder.appendingPathComponent(tone)) }
+            if registered { throw issue("iOS не приняла изменения. Старый звонок не отменён. " + error.localizedDescription) }
             throw error
+        }
+        // Keep the old alarm and tone until AlarmKit accepts the replacement.
+        do {
+            var current = try manager.alarms
+            for _ in 0..<3 where !current.contains(where:{ $0.id == newID }) {
+                try await Task.sleep(nanoseconds:150_000_000)
+                current = try manager.alarms
+            }
+            guard let saved = current.first(where:{ $0.id == newID }),
+                  saved.state == .scheduled || saved.state == .alerting else {
+                throw issue("iOS не подтвердила постановку будильника.")
+            }
+            if let fire {
+                guard case .fixed(let date) = saved.schedule,abs(date.timeIntervalSince(fire)) < 1 else {
+                    throw issue("iOS вернула другую дату звонка.")
+                }
+            }
+            if let old = existing,current.contains(where:{ $0.id == old.alarmID }) {
+                try manager.cancel(id:old.alarmID)
+            }
+        } catch {
+            let reason = error.localizedDescription
+            do { if try manager.alarms.contains(where:{ $0.id == newID }) { try manager.cancel(id:newID) } }
+            catch {
+                var duplicate = item
+                duplicate.id = newID
+                duplicate.routesStopToTask = item.mode.requiresTask
+                duplicate.systemID = newID
+                duplicate.enabled = true
+                duplicate.batch = nil
+                duplicate.once = fire
+                if let tone { defaults.set(tone, forKey:"tone." + newID.uuidString) }
+                entries.append(duplicate)
+                save()
+                throw issue("iOS не дала отменить звонки. Проверь оба будильника на главном экране.")
+            }
+            if let tone { try? files.removeItem(at:soundFolder.appendingPathComponent(tone)) }
+            throw issue("Не удалось подтвердить звонок. Проверь расписание. " + reason)
         }
         removeTone(item.id)
         if let tone { defaults.set(tone, forKey: "tone." + item.id.uuidString) }
         var active = item
+        active.routesStopToTask = item.mode.requiresTask
+        active.systemID = newID
+        if slot.single,let fire { active.time = fire }
         active.enabled = true
-        active.once = item.batch != nil ? item.time : item.days.isEmpty ? Calendar.current.nextDate(after:.now,matching:t,matchingPolicy:.nextTime) : nil
+        active.once = fire
         entries.removeAll { $0.id == item.id }
         entries.insert(active, at: 0)
         save()

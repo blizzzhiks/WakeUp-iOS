@@ -2,6 +2,10 @@ name: Build iPhone IPA
 on:
   workflow_dispatch:
     inputs:
+      screenshots:
+        description: Capture simulator screens
+        type: boolean
+        default: false
       runner:
         description: macOS runner
         type: choice
@@ -29,7 +33,7 @@ jobs:
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
           xcodebuild -version
           echo "let buildBytes: [UInt8] = [$(openssl rand 32 | od -An -v -tu1 | xargs | tr ' ' ',')]" > Shared/BuildKey.swift
-          swiftc App/CodeReader.swift App/Movement.swift Shared/Palette.swift App/Training.swift Shared/Moment.swift Shared/BuildKey.swift Shared/LocalSync.swift Tests/main.swift -o "$RUNNER_TEMP/test-alarms"
+          swiftc App/ActivityLog.swift App/WakeTone.swift App/CodeReader.swift App/Movement.swift Shared/Palette.swift App/Training.swift Shared/Moment.swift Shared/BuildKey.swift Shared/LocalSync.swift Tests/main.swift -o "$RUNNER_TEMP/test-alarms"
           "$RUNNER_TEMP/test-alarms"
           command -v xcodegen || brew install xcodegen
           xcodegen generate
@@ -45,8 +49,8 @@ jobs:
           lipo "$ext/WakeWidget" -verify_arch arm64
           plutil -lint "$ext/Info.plist"
           for plist in "$app/Info.plist" "$ext/Info.plist"; do
-            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "2.4"
-            test "$(plutil -extract CFBundleVersion raw "$plist")" = "10"
+            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "0.7"
+            test "$(plutil -extract CFBundleVersion raw "$plist")" = "18"
           done
           mv "$app/PlugIns" ./PlugIns
           ditto -c -k --keepParent Payload WakeUp-Core.ipa
@@ -64,6 +68,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - name: Capture actual screens
+        if: inputs.screenshots
         continue-on-error: true
         timeout-minutes: 4
         run: |
@@ -75,13 +80,13 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" sim/Build/Products/Debug-iphonesimulator/WakeUp.app
           mkdir shots
-          for screen in push modes warm cool; do
+          for screen in home stats profile; do
             xcrun simctl launch --terminate-running-process "$device" io.github.blizzzhiks.wakeup "wake-$screen" -AppleLanguages '(ru)' -AppleLocale ru_RU
             sleep 7
             xcrun simctl io "$device" screenshot "shots/$screen.png"
           done
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.screenshots
         with:
           name: WakeUp-Preview
           path: shots/*.png

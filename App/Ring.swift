@@ -23,6 +23,36 @@ struct Film: UIViewRepresentable {
     private var audio: AVAudioPlayer?
     @Published var paused = false
     @Published var message = ""
+    @Published var quiet = QuietWindow()
+    @Published var left = 0
+    private var normal:Float = 1
+    private var timer:Task<Void,Never>?
+    private var now:Double { ProcessInfo.processInfo.systemUptime }
+    func progress() { quiet.advance(at:now) }
+    func cycleSound() {
+        quiet.cycle(at:now)
+        timer?.cancel()
+        if quiet.level == 0 { restore(); return }
+        audio?.setVolume(quiet.level == 1 ? normal*0.1 : 0,fadeDuration:0.2)
+        tick()
+        timer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
+                guard let self,self.quiet.level != 0 else { return }
+                self.tick()
+            }
+        }
+    }
+    func tick() {
+        guard quiet.level != 0 else { return }
+        left = quiet.remaining(at:now)
+        if left == 0 { restore() }
+    }
+    private func restore() {
+        left = 0
+        timer?.cancel()
+        audio?.setVolume(normal,fadeDuration:4)
+    }
     var temporary: URL?
     func start(_ session: Session) {
         let entry = session.entry
@@ -33,17 +63,25 @@ struct Film: UIViewRepresentable {
                 video.isMuted = true
                 loop = AVPlayerLooper(player:video,templateItem:AVPlayerItem(url:media(entry.movie)))
             }
-            if entry.song.isEmpty {
-                let url = files.temporaryDirectory.appendingPathComponent("chime.caf")
-                try Self.chime(url)
-                temporary = url
+            func play(_ url:URL) -> Bool {
+                guard let sound = try? AVAudioPlayer(contentsOf:url) else { return false }
+                sound.numberOfLoops = -1
+                normal = session.preview ? 0.35 : 1
+                sound.volume = normal
+                guard sound.prepareToPlay(),sound.play() else { return false }
+                audio = sound
+                return true
             }
-            audio = try AVAudioPlayer(contentsOf:temporary ?? media(entry.song))
-            audio?.numberOfLoops = -1
-            audio?.volume = session.preview ? 0.35 : 1
-            audio?.prepareToPlay()
             video.play()
-            if audio?.play() != true { message = "Не удалось запустить звук." }
+            if !entry.song.isEmpty && play(media(entry.song)) { return }
+            if session.preview && !entry.song.isEmpty {
+                message = "Не удалось запустить выбранную песню."
+                return
+            }
+            let url = files.temporaryDirectory.appendingPathComponent("chime.caf")
+            try Self.chime(url)
+            temporary = url
+            if !play(url) { message = "Не удалось запустить звук." }
         } catch { message = error.localizedDescription }
     }
     static func chime(_ url: URL) throws {
@@ -68,6 +106,7 @@ struct Film: UIViewRepresentable {
         else { video.play(); audio?.play() }
     }
     func stop() {
+        timer?.cancel()
         video.pause()
         loop?.disableLooping()
         video.removeAllItems()
@@ -83,19 +122,43 @@ struct Ring: View {
     @StateObject private var player = Playback()
     @StateObject private var coach = Coach()
 
-    @State private var emergency = false
+
 
     @Environment(\.scenePhase) private var phase
     @State private var step:Challenge
+    @State private var exerciseIndex = 0
+    private var goal:ExerciseGoal { session.entry.workout[exerciseIndex] }
+    private var heading:String {
+        let entry = session.entry
+        let extra = entry.mode.reps ? entry.workout.count-1 : 0
+        let total = entry.mode.steps.count+extra
+        let index = step == .push ? exerciseIndex : (entry.mode.steps.firstIndex(of:step) ?? 0)+extra
+        let name = step == .push ? goal.kind.name : (step == .math ? "Реши задачу" : step.name)
+        return total > 1 ? "\(index+1) / \(total) · "+name : name
+    }
     private var math:Bool { step == .math }
     private var camera:Bool { step == .push || step == .qr }
     private func startCamera() {
-        coach.start(step,expected:session.entry.expectedCode)
+        coach.start(step,expected:session.entry.expectedCode,exercise:goal.kind)
     }
     private func complete(_ completed:Challenge) {
         guard step == completed else { return }
+        guard session.entry.mode.canComplete(step:step,count:coach.count,target:goal.target,
+            answer:Int(response),solution:puzzle.answer,code:coach.code,expected:session.entry.expectedCode) else {
+            if math { incorrect = true; response = ""; focused = true }
+            if step == .qr { coach.message = "Другой код. Попробуй ещё раз" }
+            return
+        }
         if camera { coach.stop() }
-        guard let next = session.entry.mode.next(after:completed) else { dismiss(); return }
+        player.progress()
+        if completed == .push && exerciseIndex+1 < session.entry.workout.count {
+            let nextIndex = exerciseIndex+1
+            exerciseIndex = nextIndex
+            coach.start(.push,exercise:session.entry.workout[nextIndex].kind,restart:true)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            return
+        }
+        guard let next = session.entry.mode.next(after:completed) else { store.record(session); dismiss(); return }
         focused = false
         hideControls = false
         response = ""
@@ -134,6 +197,13 @@ struct Ring: View {
                 HStack {
                     Label(session.preview ? "Предпросмотр" : "Wake Up",systemImage:"sunrise.fill").font(.headline)
                     Spacer()
+                    if session.entry.mode.requiresTask {
+                        Button { player.cycleSound() } label: {
+                            Label(player.quiet.level == 0 ? "Звук" : (player.quiet.level == 1 ? "Тихо" : "Без звука"),
+                                  systemImage:["speaker.wave.3.fill","speaker.wave.1.fill","speaker.slash.fill"][player.quiet.level])
+                            .font(.caption.bold()).padding(11).glassEffect(.regular.interactive(),in:Capsule())
+                        }
+                    }
                     if session.preview {
                         Button { dismiss() } label: { Image(systemName:"xmark.circle.fill").font(.title) }
                     }
@@ -152,10 +222,10 @@ struct Ring: View {
                         .allowsHitTesting(false)
                 }
                 if !session.entry.movie.isEmpty { Spacer(minLength:0) }
-                if camera { MotionCard(coach:coach,item:session.entry,step:step) }
+                if camera { MotionCard(coach:coach,item:session.entry,step:step,goal:goal,heading:heading) }
                 if math {
                     VStack(alignment:.leading,spacing:10) {
-                        Text(incorrect ? "Попробуй ещё раз" : session.entry.mode.title(for:.math)).font(.subheadline)
+                        Text(incorrect ? "Попробуй ещё раз" : heading).font(.subheadline)
                         HStack {
                             Text(puzzle.text).font(.title2.bold()).minimumScaleFactor(0.65).lineLimit(1)
                             Spacer()
@@ -167,6 +237,10 @@ struct Ring: View {
                     }.padding().glassPanel(20)
                 }
                 if !session.entry.movie.isEmpty && (math || camera) { Spacer(minLength:0) }
+                if player.left > 0 {
+                    Text("Без прогресса звук вернётся через \(player.left) с")
+                        .font(.caption.bold()).padding(7).background(.black.opacity(0.65),in:Capsule())
+                }
                 if !player.message.isEmpty { Text(player.message).font(.footnote).padding(6).background(ink) }
                 HStack {
                     if session.preview {
@@ -191,19 +265,11 @@ struct Ring: View {
                         }
                     } else {
                         Button {
-                            if math && Int(response) != puzzle.answer {
-                                incorrect = true; response = ""; focused = true; return
-                            }
                             complete(math ? .math : .plain)
                         } label: {
                             Text(math ? "Проверить" : session.preview ? "Завершить" : "Выключить")
                                 .font(.headline).frame(maxWidth:.infinity,minHeight:52).background(store.theme.solid,in:Capsule())
                         }
-                    }
-                    if session.entry.mode == .math || session.entry.mode == .qr {
-                        Button { emergency = true } label: {
-                            Image(systemName:"power").frame(width:50,height:52).glassEffect(.regular.interactive(),in:Capsule())
-                        }.accessibilityLabel("Экстренное отключение")
                     }
                 }
             }.foregroundStyle(.white).padding(.horizontal,20).padding(.top,12).padding(.bottom,5)
@@ -217,20 +283,23 @@ struct Ring: View {
             if camera { startCamera() }
         }
         .onChange(of:phase) { _,state in
-            if state == .background { coach.stop() }
+            if state == .background {
+                coach.stop()
+                if session.preview && !player.paused { player.toggle() }
+            }
+            if state == .active { player.tick() }
             if state == .active && camera && !coach.capture.isRunning { startCamera() }
         }
-        .onChange(of:coach.count) { _,n in
-            if step == .push && n >= session.entry.target { complete(.push) }
+        .onChange(of:coach.count) { old,n in
+            if step == .push && n > old {
+                store.record(session,stage:exerciseIndex,goal:goal,count:n)
+                player.progress()
+            }
+            if step == .push && n >= goal.target { complete(.push) }
         }
         .onChange(of:coach.code) { _,value in
             guard step == .qr,!value.isEmpty else { return }
-            if Challenge.accepts(value,expected:session.entry.expectedCode) { complete(.qr) }
-            else { coach.message = "Другой код. Попробуй ещё раз" }
-        }
-        .confirmationDialog("Выключить без задания?",isPresented:$emergency,titleVisibility:.visible) {
-            Button("Выключить",role:.destructive) { dismiss() }
-            Button("Продолжить",role:.cancel) {}
+            complete(.qr)
         }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false; coach.stop(); player.stop() }
         .interactiveDismissDisabled()

@@ -3,21 +3,23 @@ import UniformTypeIdentifiers
 import AlarmKit
 import AVFoundation
 import PhotosUI
+import UserNotifications
 
 @main struct WakeApp: App {
+    init() { UNUserNotificationCenter.current().delegate = BedNotifications.shared }
     @StateObject private var store = Store()
     var body: some Scene {
         WindowGroup {
             Group {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("wake-warm") || ProcessInfo.processInfo.arguments.contains("wake-cool") { Appearance() }
-                else if ProcessInfo.processInfo.arguments.contains("wake-sleep") { SleepView() }
+                else if ProcessInfo.processInfo.arguments.contains("wake-sleep") || ProcessInfo.processInfo.arguments.contains("wake-plan") { SleepView() }
                 else if ProcessInfo.processInfo.arguments.contains("wake-modes") || ProcessInfo.processInfo.arguments.contains("wake-push") {
                     NavigationStack {
                         ScrollView { ChallengeSettings(item:.constant(Entry(level:4,challenge:ProcessInfo.processInfo.arguments.contains("wake-push") ? .qr : .all))).padding() }
                             .photoSurface().navigationTitle("Задания")
                     }
-                } else { Home() }
+                } else if ProcessInfo.processInfo.arguments.contains("wake-night"), let night = store.planEntries.first { Editor(item:night) } else { Home() }
                 #else
                 Home()
                 #endif
@@ -29,36 +31,29 @@ import PhotosUI
 struct Home: View {
     @EnvironmentObject var store: Store
     @Environment(\.scenePhase) var phase
+    @State private var tab = 0
     @State private var draft: Entry?
     @State private var styling = false
     @State private var sleep = false
     @State private var deleting: Entry?
-    var body: some View {
+    private func showBedtime() {
+        guard store.defaults.bool(forKey:"openSleep"),store.ringing == nil else { return }
+        store.defaults.removeObject(forKey:"openSleep")
+        styling = false
+        draft = nil
+        sleep = true
+    }
+    private var alarms: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     ClockPanel()
                     HStack {
-                        Button { styling = true } label: { Label("Оформление",systemImage:"photo.on.rectangle") }
-                        Spacer()
-                        Button { sleep = true } label: { Label("Режим сна",systemImage:"moon.stars.fill") }
-                    }.font(.subheadline.weight(.semibold)).buttonStyle(.glass)
-                    if let next = store.planEntries.first(where:{ $0.enabled && $0.time > .now }) {
-                        Button { sleep = true } label: {
-                            HStack {
-                                Label(next.summary,systemImage:"moon.fill")
-                                Spacer()
-                                Text(next.clock).font(.title2.bold())
-                                Image(systemName:"chevron.right")
-                            }.padding().glassPanel()
-                        }
-                    }
-                    HStack {
                         Text("Будильники").font(.title2.bold())
                         Spacer()
                         Button { draft = Entry() } label: { Image(systemName:"plus.circle.fill").font(.largeTitle) }
                     }
-                    if store.entries.isEmpty {
+                    if store.entries.allSatisfy({ $0.batch != nil }) {
                         Button { draft = Entry() } label: {
                             Label("Добавить будильник",systemImage:"alarm").frame(maxWidth:.infinity).padding()
                         }.buttonStyle(.bordered)
@@ -68,6 +63,9 @@ struct Home: View {
                             Button { draft = item } label: {
                                 VStack(alignment:.leading,spacing:4) {
                                     Text(item.clock).font(.system(size:38,weight:.medium,design:.rounded)).foregroundStyle(item.enabled ? Color.white : .gray)
+                                    if item.mode.reps {
+                                        Text(item.workout.map { $0.kind.name + " " + String($0.target) + ($0.kind == .plank ? " с" : "") }.joined(separator:" · ")).font(.caption).lineLimit(2)
+                                    }
                                     Text(item.summary).font(.subheadline).foregroundStyle(store.theme.accent)
                                     Text(item.song.isEmpty ? "Системный сигнал" : title(item.song)).lineLimit(1).font(.footnote).foregroundStyle(.secondary)
                                 }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
@@ -86,6 +84,20 @@ struct Home: View {
             }.photoSurface().navigationTitle("Wake Up")
             .toolbar { Button("Aa") { styling = true } }
         }
+    }
+    var body:some View {
+        TabView(selection:$tab) {
+            Tab("Будильники",systemImage:"alarm.fill",value:0) { alarms }
+            Tab("Статистика",systemImage:"chart.bar.fill",value:1) { StatisticsScreen(active:tab == 1) }
+            Tab("Профиль",systemImage:"person.fill",value:2) { ProfileScreen(styling:$styling,sleep:$sleep) }
+        }.tint(store.theme.accent)
+        .onAppear {
+            #if targetEnvironment(simulator)
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("wake-stats") { tab = 1 }
+            if args.contains("wake-profile") { tab = 2 }
+            #endif
+        }
         .sheet(isPresented:$sleep) { SleepView() }
         .sheet(isPresented:$styling) { Appearance() }
         .sheet(item:$draft) { item in Editor(item:item) }
@@ -100,8 +112,10 @@ struct Home: View {
         .alert("Wake Up",isPresented:Binding(get:{!store.error.isEmpty},set:{_ in store.error = ""})) {
             Button("Понятно") {}
         } message: { Text(store.error) }
-        .onAppear { store.refresh() }
-        .onChange(of:phase) { _,p in if p == .active { store.refresh(); store.publishWidget(force:true) } }
+        .onAppear { store.refresh(); showBedtime() }
+        .task { await store.migrateBedtime() }
+        .onReceive(NotificationCenter.default.publisher(for:Notification.Name("openSleep"))) { _ in showBedtime() }
+        .onChange(of:phase) { _,p in if p == .active { store.refresh(); showBedtime(); store.publishWidget(force:true); Task { await store.refillBedtime() } } }
         .onReceive(NotificationCenter.default.publisher(for:.wakeNow)) { _ in store.refresh() }
         .task {
             for await _ in AlarmManager.shared.alarmUpdates { store.refresh() }
@@ -115,9 +129,42 @@ struct Editor: View {
     @State var item: Entry
     @State private var error = ""
     @State private var preview: Session?
+    @State private var confirmEdit = false
+    private var impact:String {
+        let span = Int(item.time.timeIntervalSince(item.bedtime ?? item.time)/60)
+        let old = store.entries.first { $0.id == item.id }
+        let offset = Int(item.time.timeIntervalSince(old?.time ?? item.time)/60)
+        let date = item.time.formatted(.dateTime.day().month(.wide).locale(Locale(identifier:"ru_RU")))
+        let change:String
+        if offset == 0 {
+            change = "Подъём останется в \(item.clock)."
+        } else {
+            let direction = offset > 0 ? "позже" : "раньше"
+            let previous = old?.clock ?? ""
+            change = "\(date) подъём на \(abs(offset)) мин \(direction).\n\(previous) → \(item.clock)"
+        }
+        let duration = span > 0 ? "На сон по плану \(span/60) ч \(span%60) мин." : "Проверь время отбоя."
+        return "\(change)\n\(duration) Остальные дни не изменятся."
+    }
+    private func saveEntry() {
+        Task {
+            do {
+                if item.batch != nil { try await store.editNight(item) }
+                else { try await store.enable(item) }
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
     var body: some View {
         NavigationStack {
             Form {
+                if item.batch != nil {
+                    Section("Одна ночь") {
+                        DatePicker("Отбой",selection:Binding(get:{item.bedtime ?? item.time},set:{ item.bedtime = $0 }),displayedComponents:[.date,.hourAndMinute]).disabled(item.checkedIn != nil)
+                        DatePicker("Подъём",selection:$item.time,displayedComponents:[.date,.hourAndMinute])
+                        Text(impact).font(.footnote).foregroundStyle(.secondary)
+                    }.environment(\.locale,Locale(identifier:"ru_RU")).listRowBackground(store.theme.base.opacity(0.60))
+                } else {
                 DatePicker("Время",selection:$item.time,displayedComponents:.hourAndMinute)
                     .datePickerStyle(.wheel).labelsHidden().frame(maxWidth:.infinity)
                     .environment(\.locale,Locale(identifier:"ru_RU"))
@@ -135,6 +182,7 @@ struct Editor: View {
                     }
                 }
                 .listRowBackground(store.theme.base.opacity(0.60))
+                }
                 Section {
                     NavigationLink { MediaShelf(item:$item) } label: {
                         VStack(alignment:.leading,spacing:7) {
@@ -143,25 +191,26 @@ struct Editor: View {
                             Label(item.movie.isEmpty ? "Без клипа" : title(item.movie),systemImage:"film")
                         }.font(.subheadline.weight(.semibold)).buttonStyle(.glass).lineLimit(1)
                     }
-                } footer: { Text("На заблокированном экране звучат первые 27 секунд выбранной песни. Нажми «Открыть» для полной песни, клипа и задачи. Системная кнопка «Стоп» завершает звонок без задачи.") }
+                } footer: { Text("На заблокированном экране звучит до 27 секунд песни. Если фрагмент не читается или слишком тихий, используется системный сигнал. Нажми «Открыть» для полной песни, клипа и задачи. «Стоп» глушит системный сигнал. Если выбрано задание, Wake Up попросит iOS открыть его.") }
                 .listRowBackground(store.theme.base.opacity(0.60))
                 Section("Пробуждение") {
                     NavigationLink {
                         ScrollView { ChallengeSettings(item:$item).padding() }.photoSurface().navigationTitle("Задания")
-                    } label: { Label(item.mode.name,systemImage:item.mode.symbol) }
+                    } label: { Label(item.taskName,systemImage:item.mode.symbol) }
                     Button { do { try item.validate(); preview = Session(entry:item,preview:true) } catch { self.error = error.localizedDescription } } label: { Label("Предпросмотр со звуком",systemImage:"play.circle.fill") }
                 }
                 .listRowBackground(store.theme.base.opacity(0.60))
                 Button {
-                    Task {
-                        do { try await store.enable(item); dismiss() }
-                        catch { self.error = error.localizedDescription }
-                    }
+                    if item.batch == nil { saveEntry() } else { confirmEdit = true }
                 } label: {
-                    Text(store.working ? "Сохраняю…" : "Сохранить и включить").font(.headline).frame(maxWidth:.infinity).foregroundStyle(.white)
+                    Text(store.working ? "Сохраняю…" : item.batch != nil ? "Сохранить изменения" : "Сохранить и включить").font(.headline).frame(maxWidth:.infinity).foregroundStyle(.white)
                 }.listRowBackground(store.theme.solid).disabled(store.working)
             }.scrollContentBackground(.hidden).photoSurface()
-            .navigationTitle("Будильник").navigationBarTitleDisplayMode(.inline)
+            .alert("Изменить одну ночь?",isPresented:$confirmEdit) {
+                Button("Отмена",role:.cancel) {}
+                Button("Сохранить") { saveEntry() }
+            } message: { Text(impact) }
+            .navigationTitle(item.batch == nil ? "Будильник" : "Ночь по плану").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Отмена") { dismiss() } } }
             .alert("Wake Up",isPresented:Binding(get:{!error.isEmpty},set:{_ in error = ""})) {
                 Button("Понятно") {}
@@ -223,6 +272,7 @@ struct MediaShelf: View {
             Button("Предпросмотр клипа с музыкой") { sample?.stop(); sample = nil; preview = Session(entry:item,preview:true) }
         }.photoSurface().navigationTitle("Медиатека")
         .onAppear { reload() }.onDisappear { sample?.stop() }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.didEnterBackgroundNotification)) { _ in sample?.stop() }
         .onChange(of:video) { _,_ in sample?.stop();sample = nil;reload() }
         .fileImporter(isPresented:$importing,allowedContentTypes:video ? [.movie] : [.audio],allowsMultipleSelection:true) { result in
             do {

@@ -35,8 +35,30 @@ extension Store {
             }
             try? image.jpegData(compressionQuality:0.94)?.write(to:media(warm ? "wall-peach.jpg" : "wall-ocean.jpg"))
         }
-        look.background = args.contains("wake-warm") || args.contains("wake-home") ? "wall-peach.jpg" : "wall-ocean.jpg"
-        entries = [Entry(days:Set(0...4),song:"Rock N Roll · Central Cee.mp3",challenge:.push)]
+        look.background = args.contains("wake-plan") || args.contains("wake-night") || args.contains("wake-sleep") || args.contains("wake-warm") || args.contains("wake-home") ? "wall-peach.jpg" : "wall-ocean.jpg"
+        if args.contains("wake-plan") || args.contains("wake-night") {
+            let group = UUID()
+            entries = SleepPlan().dates(after:.now).map { day in
+                Entry(time:day.wake,enabled:true,once:day.wake,batch:group,bedtime:day.bed,reminders:true)
+            }
+            return
+        }
+        entries = [Entry(days:Set(0...4),song:"Доброе утро.mp3",challenge:.push)]
+        if args.contains("wake-stats") || args.contains("wake-profile") {
+            activity = ActivityLog()
+            let cal = activityCalendar
+            for i in 0..<72 where i%7 != 5 && i%10 != 4 {
+                let date = cal.date(byAdding:.day,value:-i,to:Date.now)!
+                for j in 0...((i+1)%3) {
+                    let id = UUID()
+                    for (n,kind) in Exercise.allCases.enumerated() {
+                        let amount = [20,10,5,30][n]
+                        activity.record(id,preview:false,stage:n,goal:ExerciseGoal(kind,amount),count:amount,at:date,cal:cal)
+                    }
+                    activity.record(id,preview:false,at:date,cal:cal)
+                }
+            }
+        }
     }
 }
 #endif

@@ -54,6 +54,17 @@ enum Challenge:String,Codable,CaseIterable,Identifiable {
         guard let i = steps.firstIndex(of:step),i+1 < steps.count else { return nil }
         return steps[i+1]
     }
+    var requiresTask:Bool { !steps.isEmpty }
+    func canComplete(step:Challenge,count:Int,target:Int,answer:Int?,solution:Int,code:String,expected:String?) -> Bool {
+        guard steps.contains(step) || (self == .plain && step == .plain) else { return false }
+        switch step {
+        case .plain: return self == .plain
+        case .math: return answer == solution
+        case .push: return target > 0 && count >= target
+        case .qr: return Self.accepts(code,expected:expected)
+        default: return false
+        }
+    }
     var reps:Bool { steps.contains(.push) }
     var usesMath:Bool { steps.contains(.math) }
     var scans:Bool { steps.contains(.qr) }
@@ -112,5 +123,80 @@ struct Puzzle {
             if Bool.random() { text = "\(n) + \(m)"; answer = n+m }
             else { text = "\(m+n) − \(n)"; answer = m }
         }
+    }
+}
+
+struct BedCheck {
+    let bed:Date
+    let wake:Date
+    func fireDate(_ stage:BedMessage,after now:Date,confirmed:Bool) -> Date? {
+        guard !confirmed else { return nil }
+        let when = bed.addingTimeInterval(stage.offset)
+        return when > now && when < wake ? when : nil
+    }
+    func reminders(after now:Date,confirmed:Bool) -> [Date] {
+        BedMessage.allCases.compactMap { fireDate($0,after:now,confirmed:confirmed) }
+    }
+    func fits(previous:Date?,next:Date?,now:Date) -> Bool {
+        if let previous,bed <= previous { return false }
+        if let next,wake >= next { return false }
+        return bed < wake && wake > now
+    }
+}
+
+struct AlarmSlot:Equatable {
+    let fixed:Date?
+    let hour:Int
+    let minute:Int
+    let days:Set<Int>
+    let song:String
+    var single:Bool { fixed == nil && days.isEmpty }
+    func fireDate(after now:Date,calendar:Calendar = .current) -> Date? {
+        if let fixed { return fixed }
+        guard single else { return nil }
+        return calendar.nextDate(after:now,matching:DateComponents(hour:hour,minute:minute,second:0),matchingPolicy:.nextTime)
+    }
+    func canReuse(_ old:Self?,registered:Bool) -> Bool {
+        // A saved one-shot might refer to a fired alarm, even at the same clock time.
+        !single && registered && old == self
+    }
+}
+
+enum BedMessage:String,CaseIterable {
+    case before, soon, late
+    var offset:TimeInterval {
+        switch self {
+        case .before: return -3600
+        case .soon: return -300
+        case .late: return 300
+        }
+    }
+    func options(bed:String) -> [String] {
+        switch self {
+        case .before: return [
+            "дружище через час отбой если в \(bed) ты не будешь в кровати это не круто",
+            "бро если через час ты ещё не будешь храпеть всё потрачено",
+            "дружище через час отбой не дай бог не дай бог ты не уснешь"
+        ]
+        case .soon: return [
+            "дружище через пять минут уже должен спать давай выключай свой playstation и ложись спать",
+            "через пять минут отбой давай всё баиньки",
+            "через пять минут чтобы уже в кровате лежал это приказ",
+            "всё дружище заканчиваем ты и так весь день тиктоки смотришь пять минут у тебя осталось"
+        ]
+        case .late: return [
+            "дружище мы с тобой договорились а ты нарушил правила договора давай всё спать",
+            "бро чё за дела пять минут прошло а ты ещё не отметился всё спать давай",
+            "ты чё забыл про меня"
+        ]
+        }
+    }
+    func pick(previous:Int?,saved:Int?) -> Int {
+        let choices = options(bed:"").indices.filter { $0 != previous }
+        if let saved,choices.contains(saved) { return saved }
+        return choices.randomElement() ?? 0
+    }
+    static func identifiers(_ id:String) -> [String] {
+        [id] + allCases.map { id + "." + $0.rawValue }
     }
 }
